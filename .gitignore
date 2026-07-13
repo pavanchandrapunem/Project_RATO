@@ -1,0 +1,56 @@
+# Python
+__pycache__/
+*.py[cod]
+*.so
+
+# Virtual environments
+venv/
+.env/
+edge_env/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Logs
+*.log
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# PyTorch
+*.pt
+*.pth
+checkpoints/
+runs/
+tensorboard/
+
+# Experiment outputs
+outputs/
+results/
+figures/
+plots/
+*.png
+*.pdf
+
+# Temporary files
+*.tmp
+*.swp
+
+# Bytecode
+*.pyo
+
+# Build
+build/
+dist/
+
+# Coverage
+.coverage
+htmlcov/
+
+# Cache
+.cache/
