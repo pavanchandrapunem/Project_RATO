@@ -54,3 +54,6 @@ htmlcov/
 
 # Cache
 .cache/
+
+# Generated paper reproduction artifacts
+paper_results/
