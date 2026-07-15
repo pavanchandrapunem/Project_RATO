@@ -3,6 +3,7 @@ __pycache__/
 
 logs/
 results/
+results_paper/
 DT_MADDPG_NOMA/logs/
 DT_MADDPG_NOMA/results/
 DT_MADDPG_NOMA/results_paper/

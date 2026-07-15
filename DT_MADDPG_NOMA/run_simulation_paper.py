@@ -83,8 +83,13 @@ from env.digital_twin        import DigitalTwin
 from env.edge_server         import load_variance, count_overloaded
 from env.user_equipment      import get_task, get_latency_budget, get_sensitivity_weights
 from agents.maddpg           import MADDPGController
-from utils.reward            import compute_all_rewards
+from utils.reward            import compute_all_reward_details
 from utils.metrics_collector import MetricsCollector
+from utils.training_diagnostics import (
+    EpisodeDiagnostics, controller_changed, controller_snapshots,
+    print_episode_diagnostics, append_episode_diagnostics_csv
+)
+from utils.unit_audit import print_unit_audit
 from configs.config import (
     SIMULATION_STEPS, NUM_EPISODES, DATASET_FILE, LOG_INTERVAL, EVAL_MODE,
     BANDWIDTH_HZ, NUM_UES, NUM_EDGE_SERVERS, NUM_CLOUD_SERVERS,
@@ -94,8 +99,8 @@ from configs.config import (
 )
 
 # ── Paper-specific output paths (separate from GNN run) ──────────────────────
-RUN_TIMESTAMP   = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-RESULTS_DIR     = os.path.join(os.getcwd(), "results", RUN_TIMESTAMP)
+RUN_TIMESTAMP   = datetime.now().strftime("%Y%m%d_%I-%M-%S_%p_%f").lower()
+RESULTS_DIR     = os.path.join(os.getcwd(), "results_paper", RUN_TIMESTAMP)
 CHECKPOINT_PATH = "maddpg_paper_checkpoint.pt"
 
 # ── CLI arguments ─────────────────────────────────────────────────────────────
@@ -115,7 +120,8 @@ torch.manual_seed(RANDOM_SEED)
 _dt:      DigitalTwin      = None
 _maddpg:  MADDPGController = None
 _metrics: MetricsCollector = MetricsCollector(
-    csv_filename="DT_MADDPG_NOMA_paper_training_results.csv"
+    csv_filename="DT_MADDPG_NOMA_paper_training_results.csv",
+    include_gnn_scheme=False,
 )
 
 # ── Per-episode step buffers ──────────────────────────────────────────────────
@@ -124,6 +130,7 @@ _prev_actions: list = None
 _es_assign:    list = []
 _step_rewards: list = []
 _power_log:    list = []
+_episode_diag: EpisodeDiagnostics = EpisodeDiagnostics()
 
 # Agent state dimension is computed once after simulator loads
 # = 5 * num_edge_servers + 6 local UE features
@@ -183,7 +190,7 @@ def _build_state_paper(agent_id: int) -> np.ndarray:
     user = _dt.get_user(agent_id)
 
     if user is not None:
-        lat_budget = get_latency_budget(user)          # seconds
+        lat_budget = get_latency_budget(user, agent_id) # seconds
         # user.delays values can be None before the first tick — default to 0
         raw_delay  = list(user.delays.values())[0] if user.delays else None
         cur_delay  = float(raw_delay) / 1000.0 if raw_delay is not None else 0.0
@@ -358,10 +365,14 @@ def dt_maddpg_noma_paper(parameters):
     actions = _maddpg.act(states, explore=explore)
 
     # ── 4. Execute offloading decisions ───────────────────────────────────────
-    target_indices, noma_sums = _execute_actions(actions, es_assign)
+    target_indices, noma_sums, noma_lambdas, exec_stats = _execute_actions(actions, es_assign)
 
     # ── 5. Compute rewards (same paper reward function) ───────────────────────
-    rewards     = compute_all_rewards(actions, _dt, target_indices)
+    reward_details = compute_all_reward_details(actions, _dt, target_indices)
+    for i, lam in enumerate(noma_lambdas[:len(reward_details)]):
+        reward_details[i]["noma_lambda"] = float(lam)
+        reward_details[i]["allocated_transmission_power"] = float(lam * TOTAL_TRANSMISSION_POWER_W)
+    rewards     = [item["reward"] for item in reward_details]
     mean_reward = float(np.mean(rewards))
     _step_rewards.append(mean_reward)
 
@@ -372,6 +383,17 @@ def dt_maddpg_noma_paper(parameters):
     noma_mbps   = _calc_noma_throughput_mbps(n_ues, n_es)
 
     _power_log.append(total_power)
+    _episode_diag.record_reward_details(reward_details)
+    _episode_diag.offload_success.append(off_succ)
+    _episode_diag.successful_migrations += exec_stats["successful_migrations"]
+    _episode_diag.failed_migrations += exec_stats["failed_migrations"]
+    _episode_diag.capacity_rejections += exec_stats["capacity_rejections"]
+    _episode_diag.record_noma(
+        lambdas=noma_lambdas,
+        lambda_sums=noma_sums,
+        tx_power=TOTAL_TRANSMISSION_POWER_W,
+        compute_power=total_power,
+    )
 
     _metrics.record_step(
         step            = step,
@@ -393,10 +415,11 @@ def dt_maddpg_noma_paper(parameters):
         dones  = [0.0] * n_ues
         _maddpg.store(_prev_states, _prev_actions, rewards, states, dones)
         losses = _maddpg.update()
+        _episode_diag.record_losses(losses, step)
 
         if step % LOG_INTERVAL == 0 and losses:
-            c_avg = np.mean([v for k, v in losses.items() if "critic" in k])
-            a_avg = np.mean([v for k, v in losses.items() if "actor"  in k])
+            c_avg = np.mean([v for k, v in losses.items() if k.endswith("/critic")])
+            a_avg = np.mean([v for k, v in losses.items() if k.endswith("/actor")])
             print(f"  [Step {step:4d}]  "
                   f"reward={mean_reward:+.4f}  "
                   f"lv={lv:.3f}  "
@@ -427,6 +450,12 @@ def _execute_actions(actions: list, es_assign: list):
     services = [s for s in Service.all() if not s.being_provisioned]
     target_indices = []
     noma_sums = []
+    noma_lambdas = []
+    stats = {
+        "successful_migrations": 0,
+        "failed_migrations": 0,
+        "capacity_rejections": 0,
+    }
 
     for idx, service in enumerate(services):
         if idx >= len(actions):
@@ -445,19 +474,24 @@ def _execute_actions(actions: list, es_assign: list):
                   f"{service.server} → {target_es}")
             try:
                 service.provision(target_server=target_es)
+                stats["successful_migrations"] += 1
             except Exception:
-                pass
+                stats["failed_migrations"] += 1
+                stats["capacity_rejections"] += 1
 
         # NOMA power allocation update: raw actor outputs → softmax λ values.
         n_cluster = max(1, _dt.get_noma_cluster_size(target_es.id))
         raw_power = np.resize(np.asarray(action[1:], dtype=np.float32), n_cluster)
-        _dt.set_noma_power(target_es.id, _softmax(raw_power))
+        alloc = _softmax(raw_power)
+        _dt.set_noma_power(target_es.id, alloc)
         noma_sums.append(_dt.get_noma_power_sum(target_es.id))
+        noma_lambdas.extend(float(v) for v in alloc)
 
     while len(target_indices) < len(actions):
         target_indices.append(es_assign[len(target_indices)])
+        noma_lambdas.append(1.0)
 
-    return target_indices, noma_sums
+    return target_indices, noma_sums, noma_lambdas, stats
 
 
 # =============================================================================
@@ -550,7 +584,7 @@ def _plot_convergence():
 # =============================================================================
 
 def run_episode(episode: int) -> float:
-    global _dt, _maddpg, _prev_states, _prev_actions, _AGENT_STATE_DIM
+    global _dt, _maddpg, _prev_states, _prev_actions, _AGENT_STATE_DIM, _episode_diag
 
     if _metrics.csv_path is None:
         _metrics.set_output_dir(RESULTS_DIR)
@@ -563,6 +597,7 @@ def run_episode(episode: int) -> float:
     _power_log.clear()
     _prev_states  = None
     _prev_actions = None
+    _episode_diag.reset_episode()
 
     # ── Resolve dataset path ──────────────────────────────────────────────────
     dataset_path = os.path.join(ROOT, args.dataset)
@@ -618,6 +653,8 @@ def run_episode(episode: int) -> float:
             print(f"  [{mode} checkpoint]: {ckpt}")
             _maddpg.load(ckpt)
 
+    param_before = controller_snapshots(_maddpg)
+
     # ── Run simulation ────────────────────────────────────────────────────────
     sim.run_model()
 
@@ -634,6 +671,28 @@ def run_episode(episode: int) -> float:
     print(f"     load_var    = {ep_metrics['load_variance']:.4f}")
     print(f"     off_success = {ep_metrics['offload_success_rate']:.4f}")
     print(f"     noma_rate   = {ep_metrics['noma_throughput_Mbps']:.2f} Mbps")
+
+    exploration = float(np.mean([agent._noise for agent in _maddpg.agents]))
+    diag_summary = _episode_diag.summary(
+        buffer_size=len(_maddpg.buffer),
+        exploration=exploration,
+        actor_changed=controller_changed(param_before, _maddpg, "actor"),
+        critic_changed=controller_changed(param_before, _maddpg, "critic"),
+        target_actor_changed=controller_changed(param_before, _maddpg, "target_actor"),
+        target_critic_changed=controller_changed(param_before, _maddpg, "target_critic"),
+    )
+    print_episode_diagnostics(
+        "DT-MADDPG-NOMA paper runner",
+        episode + 1,
+        diag_summary,
+        include_gnn=False,
+    )
+    append_episode_diagnostics_csv(
+        os.path.join(RESULTS_DIR, "training_diagnostics_paper.csv"),
+        episode + 1,
+        diag_summary,
+        include_gnn=False,
+    )
 
     if (episode + 1) % 50 == 0 or episode == args.episodes - 1:
         _plot_episode(sim, episode + 1)
@@ -659,11 +718,13 @@ def main():
     print(f"  Mode       : {'EVAL (no training)' if args.eval else 'TRAIN'}")
     print(f"  Checkpoint : {args.checkpoint}")
     print(f"  Results    : {RESULTS_DIR}/")
+    print("  GNN usage  : not imported, not instantiated, not used")
     if torch.cuda.is_available():
         print(f"  GPU        : {torch.cuda.get_device_name(0)}")
     else:
         print(f"  GPU        : not available (running on CPU)")
     _print_config_summary()
+    print_unit_audit()
     print("=" * 60 + "\n")
 
     _metrics.set_output_dir(RESULTS_DIR)

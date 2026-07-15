@@ -16,7 +16,7 @@
 
 from configs.config import (
     TASK_DATA_SIZES_MB, TASK_CPU_CYCLES_PER_BIT,
-    DEFAULT_LATENCY_BUDGET_S
+    DEFAULT_LATENCY_BUDGET_S, ASSUMED_SLA_DEADLINES_S
 )
 
 
@@ -37,16 +37,25 @@ def get_task(agent_id: int) -> dict:
     }
 
 
-def get_latency_budget(user) -> float:
-    """
-    Extract maximum tolerable latency (seconds) from EdgeSimPy User object.
-    delay_slas values are in milliseconds.
-    """
+def _agent_index_from_user(user) -> int:
     try:
-        svc_id = str(list(user.delay_slas.keys())[0])
-        return float(user.delay_slas[svc_id]) / 1000.0    # ms → s
+        return max(int(user.id) - 1, 0)
     except Exception:
-        return DEFAULT_LATENCY_BUDGET_S
+        return 0
+
+
+def get_latency_budget(user, agent_id: int = None) -> float:
+    """
+    Return the assumed SLA deadline in seconds.
+
+    The paper does not numerically report exact SLA deadlines. EdgeSimPy sample
+    datasets contain 500 ms delay_slas, which are inconsistent with 30--60 MB
+    task uploads over the paper-reported 20 MHz NOMA link. We therefore use the
+    task-size SLA assumptions defined in config.py.
+    """
+    idx = agent_id if agent_id is not None else _agent_index_from_user(user)
+    task_size = TASK_DATA_SIZES_MB[idx % len(TASK_DATA_SIZES_MB)]
+    return float(ASSUMED_SLA_DEADLINES_S.get(task_size, DEFAULT_LATENCY_BUDGET_S))
 
 
 def get_current_delay(user) -> float:

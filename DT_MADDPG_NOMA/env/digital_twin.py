@@ -21,6 +21,7 @@ from configs.config import (
     CHANNEL_GAIN_DB_MIN, CHANNEL_GAIN_DB_MAX, RANDOM_SEED, NUM_CLOUD_SERVERS,
     TASK_DATA_SIZES_MB
 )
+from env.user_equipment import get_latency_budget
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -260,7 +261,7 @@ class DigitalTwin:
             user = self._us_list[agent_id]
             try:
                 svc_id = str(list(user.delay_slas.keys())[0])
-                lat_budget = float(user.delay_slas[svc_id]) / 1000.0
+                lat_budget = get_latency_budget(user, agent_id)
                 raw_delay = user.delays.get(svc_id, 0)
                 cur_delay = float(raw_delay or 0.0) / 1000.0
             except Exception:

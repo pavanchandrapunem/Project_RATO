@@ -44,6 +44,7 @@ import argparse
 from datetime import datetime
 import numpy as np
 import torch
+import torch.nn.functional as F
 import pandas as pd
 import matplotlib
 matplotlib.use("Agg")
@@ -69,8 +70,14 @@ from gnn_encoder              import GNNEncoder
 from env.digital_twin         import DigitalTwin
 from env.edge_server          import load_variance, count_overloaded
 from agents.maddpg            import MADDPGController
-from utils.reward             import compute_all_rewards
+from utils.reward             import compute_all_reward_details
 from utils.metrics_collector  import MetricsCollector
+from utils.training_diagnostics import (
+    EpisodeDiagnostics, any_parameter_changed, controller_changed,
+    controller_snapshots, grad_norm, parameters_snapshot,
+    print_episode_diagnostics, append_episode_diagnostics_csv
+)
+from utils.unit_audit import print_unit_audit
 from configs.config import (
     SIMULATION_STEPS, NUM_EPISODES, DATASET_FILE, RESULTS_DIR,
     CHECKPOINT_PATH, LOG_INTERVAL, EVAL_MODE,
@@ -99,8 +106,8 @@ np.random.seed(RANDOM_SEED)
 torch.manual_seed(RANDOM_SEED)
 
 # Each run writes results under the current working directory:
-#   ./results/YYYYMMDD_HHMMSS/
-RUN_TIMESTAMP = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+#   ./results/YYYYMMDD_hh-mm-ss_am_ffffff/
+RUN_TIMESTAMP = datetime.now().strftime("%Y%m%d_%I-%M-%S_%p_%f").lower()
 RESULTS_DIR = os.path.join(os.getcwd(), "results", RUN_TIMESTAMP)
 
 # State dimension: GNN global embedding (32-d) + 6 local UE features
@@ -108,7 +115,8 @@ AGENT_STATE_DIM = GNN_EMBED_DIM + 6
 
 # ── Module-level singletons (reset / created per episode where noted) ─────────
 _dt:      DigitalTwin      = None   # reset each episode
-_gnn:     GNNEncoder       = None   # reset each episode
+_gnn:     GNNEncoder       = None   # persistent trainable encoder
+_gnn_opt: torch.optim.Optimizer = None
 _maddpg:  MADDPGController = None   # created ONCE, reused across episodes
 _metrics: MetricsCollector = MetricsCollector()  # lives for the whole run
 
@@ -118,6 +126,7 @@ _prev_actions: list = None
 _es_assign:    list = []
 _step_rewards: list = []
 _power_log:    list = []
+_episode_diag: EpisodeDiagnostics = EpisodeDiagnostics()
 
 # =============================================================================
 # EdgeSimPy custom collect method
@@ -201,6 +210,27 @@ def _validate_loaded_configuration():
           f"{EDGE_CLOUD_RATE_BPS/1e6:.0f} Mbps edge-cloud")
 
 
+def _train_gnn_reconstruction(graph_data):
+    """
+    Train the GNN with an auxiliary Digital Twin reconstruction objective.
+
+    The GNN embedding is used as the policy's graph-state summary. This objective
+    forces the encoder to preserve the normalized resource features it receives
+    from the Digital Twin graph.
+    """
+    if args.eval or _gnn is None or _gnn_opt is None:
+        return 0.0, 0.0
+    _gnn.train()
+    _gnn_opt.zero_grad()
+    node_emb, _ = _gnn(graph_data.x, graph_data.edge_index)
+    recon = _gnn.reconstruct_node_features(node_emb)
+    loss = F.mse_loss(recon, graph_data.x)
+    loss.backward()
+    gnorm = grad_norm(_gnn.parameters())
+    _gnn_opt.step()
+    return float(loss.detach().cpu()), float(gnorm)
+
+
 # =============================================================================
 # Step-level metric helpers
 # =============================================================================
@@ -264,6 +294,9 @@ def dt_gnn_maddpg_noma(parameters):
 
     # ── 2. GNN encode ─────────────────────────────────────────────────────────
     graph_data          = _dt.graph_data()
+    gnn_loss, gnn_grad = _train_gnn_reconstruction(graph_data)
+    if not args.eval:
+        _episode_diag.record_gnn_update(gnn_loss, gnn_grad)
     node_emb, graph_emb = _gnn.encode(graph_data)
     # graph_emb : np.ndarray [GNN_EMBED_DIM]
 
@@ -281,10 +314,14 @@ def dt_gnn_maddpg_noma(parameters):
     actions = _maddpg.act(states, explore=explore)
 
     # ── 5. Execute offloading / migration decisions ───────────────────────────
-    target_indices, noma_sums = _execute_actions(actions, es_assign)
+    target_indices, noma_sums, noma_lambdas, exec_stats = _execute_actions(actions, es_assign)
 
     # ── 6. Compute rewards ────────────────────────────────────────────────────
-    rewards     = compute_all_rewards(actions, _dt, target_indices)
+    reward_details = compute_all_reward_details(actions, _dt, target_indices)
+    for i, lam in enumerate(noma_lambdas[:len(reward_details)]):
+        reward_details[i]["noma_lambda"] = float(lam)
+        reward_details[i]["allocated_transmission_power"] = float(lam * TOTAL_TRANSMISSION_POWER_W)
+    rewards     = [item["reward"] for item in reward_details]
     mean_reward = float(np.mean(rewards))
     _step_rewards.append(mean_reward)
 
@@ -295,6 +332,17 @@ def dt_gnn_maddpg_noma(parameters):
     noma_mbps      = _calc_noma_throughput_mbps(n_ues, n_es)
 
     _power_log.append(total_power)
+    _episode_diag.record_reward_details(reward_details)
+    _episode_diag.offload_success.append(off_succ)
+    _episode_diag.successful_migrations += exec_stats["successful_migrations"]
+    _episode_diag.failed_migrations += exec_stats["failed_migrations"]
+    _episode_diag.capacity_rejections += exec_stats["capacity_rejections"]
+    _episode_diag.record_noma(
+        lambdas=noma_lambdas,
+        lambda_sums=noma_sums,
+        tx_power=TOTAL_TRANSMISSION_POWER_W,
+        compute_power=total_power,
+    )
 
     _metrics.record_step(
         step           = step,
@@ -316,10 +364,11 @@ def dt_gnn_maddpg_noma(parameters):
         dones  = [0.0] * n_ues
         _maddpg.store(_prev_states, _prev_actions, rewards, states, dones)
         losses = _maddpg.update()
+        _episode_diag.record_losses(losses, step)
 
         if step % LOG_INTERVAL == 0 and losses:
-            c_avg = np.mean([v for k, v in losses.items() if "critic" in k])
-            a_avg = np.mean([v for k, v in losses.items() if "actor"  in k])
+            c_avg = np.mean([v for k, v in losses.items() if k.endswith("/critic")])
+            a_avg = np.mean([v for k, v in losses.items() if k.endswith("/actor")])
             print(f"  [Step {step:4d}]  "
                   f"reward={mean_reward:+.4f}  "
                   f"lv={lv:.3f}  "
@@ -355,6 +404,12 @@ def _execute_actions(actions: list, es_assign: list):
     services = [s for s in Service.all() if not s.being_provisioned]
     target_indices = []
     noma_sums = []
+    noma_lambdas = []
+    stats = {
+        "successful_migrations": 0,
+        "failed_migrations": 0,
+        "capacity_rejections": 0,
+    }
 
     for idx, service in enumerate(services):
         if idx >= len(actions):
@@ -373,20 +428,25 @@ def _execute_actions(actions: list, es_assign: list):
                   f"{service.server} → {target_es}")
             try:
                 service.provision(target_server=target_es)
+                stats["successful_migrations"] += 1
             except Exception:
-                pass    # capacity constraint — skip silently
+                stats["failed_migrations"] += 1
+                stats["capacity_rejections"] += 1
 
         # ── NOMA power allocation update ─────────────────────────────────────
         es_id     = target_es.id
         n_cluster = max(1, _dt.get_noma_cluster_size(es_id))
         raw_power = np.resize(np.asarray(action[1:], dtype=np.float32), n_cluster)
-        _dt.set_noma_power(es_id, _softmax(raw_power))
+        alloc = _softmax(raw_power)
+        _dt.set_noma_power(es_id, alloc)
         noma_sums.append(_dt.get_noma_power_sum(es_id))
+        noma_lambdas.extend(float(v) for v in alloc)
 
     while len(target_indices) < len(actions):
         target_indices.append(es_assign[len(target_indices)])
+        noma_lambdas.append(1.0)
 
-    return target_indices, noma_sums
+    return target_indices, noma_sums, noma_lambdas, stats
 
 
 # =============================================================================
@@ -486,7 +546,7 @@ def _plot_convergence():
 # =============================================================================
 
 def run_episode(episode: int) -> float:
-    global _dt, _gnn, _maddpg, _prev_states, _prev_actions
+    global _dt, _gnn, _gnn_opt, _maddpg, _prev_states, _prev_actions, _episode_diag
 
     if _metrics.csv_path is None:
         _metrics.set_output_dir(RESULTS_DIR)
@@ -500,6 +560,7 @@ def run_episode(episode: int) -> float:
     _power_log.clear()
     _prev_states  = None
     _prev_actions = None
+    _episode_diag.reset_episode()
 
     # ── Resolve dataset path ──────────────────────────────────────────────────
     # Datasets live in the EdgeAISIM root (same folder as GNN.py)
@@ -533,8 +594,11 @@ def run_episode(episode: int) -> float:
     print(f"  Dataset   : {args.dataset}")
     print(f"  UEs       : {n_ues}  |  Edge Servers: {n_es}  |  Steps: {args.steps}")
 
-    # ── Initialise GNN encoder (fresh each episode — lightweight, stateless) ──
-    _gnn = GNNEncoder()
+    # ── Initialise trainable GNN encoder once and reuse across episodes ───────
+    if _gnn is None:
+        _gnn = GNNEncoder()
+        _gnn_opt = torch.optim.Adam(_gnn.parameters(), lr=1e-3)
+        print("  GNN optimizer: Adam over all GNNEncoder parameters")
 
     # ── Initialise MADDPG once; reuse across all episodes ─────────────────────
     if _maddpg is None:
@@ -553,6 +617,9 @@ def run_episode(episode: int) -> float:
             print(f"  [INFO] Resuming from checkpoint: {ckpt}")
             _maddpg.load(ckpt)
 
+    param_before = controller_snapshots(_maddpg)
+    gnn_before = parameters_snapshot(_gnn)
+
     # ── Run simulation ────────────────────────────────────────────────────────
     sim.run_model()
 
@@ -570,6 +637,30 @@ def run_episode(episode: int) -> float:
     print(f"     load_var    = {ep_metrics['load_variance']:.4f}")
     print(f"     off_success = {ep_metrics['offload_success_rate']:.4f}")
     print(f"     noma_rate   = {ep_metrics['noma_throughput_Mbps']:.2f} Mbps")
+
+    exploration = float(np.mean([agent._noise for agent in _maddpg.agents]))
+    diag_summary = _episode_diag.summary(
+        buffer_size=len(_maddpg.buffer),
+        exploration=exploration,
+        actor_changed=controller_changed(param_before, _maddpg, "actor"),
+        critic_changed=controller_changed(param_before, _maddpg, "critic"),
+        target_actor_changed=controller_changed(param_before, _maddpg, "target_actor"),
+        target_critic_changed=controller_changed(param_before, _maddpg, "target_critic"),
+        gnn_changed=any_parameter_changed(gnn_before, _gnn),
+    )
+    print("     gnn_parameters_in_optimizer: True")
+    print_episode_diagnostics(
+        "DT-GNN-MADDPG-NOMA runner",
+        episode + 1,
+        diag_summary,
+        include_gnn=True,
+    )
+    append_episode_diagnostics_csv(
+        os.path.join(RESULTS_DIR, "training_diagnostics_gnn.csv"),
+        episode + 1,
+        diag_summary,
+        include_gnn=True,
+    )
 
     # ── Save plots and checkpoint every 50 episodes, and at the very end ──────
     if (episode + 1) % 50 == 0 or episode == args.episodes - 1:
@@ -601,6 +692,7 @@ def main():
         print(f"  GPU        : not available (running on CPU)")
     print(f"  Results    : {RESULTS_DIR}/")
     _print_config_summary()
+    print_unit_audit()
     print("=" * 60 + "\n")
 
     _metrics.set_output_dir(RESULTS_DIR)

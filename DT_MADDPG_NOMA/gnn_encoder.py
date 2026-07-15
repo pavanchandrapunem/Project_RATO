@@ -69,6 +69,7 @@ class GNNEncoder(nn.Module):
             GCNLayer(dims[i], dims[i + 1]) for i in range(GNN_NUM_LAYERS)
         ])
         self.proj = nn.Linear(GNN_EMBED_DIM, GNN_EMBED_DIM)
+        self.reconstruction_head = nn.Linear(GNN_EMBED_DIM, GNN_IN_CHANNELS)
 
     def forward(self, x, edge_index):
         for layer in self.layers:
@@ -76,6 +77,10 @@ class GNNEncoder(nn.Module):
         node_emb  = F.relu(self.proj(x))          # [N, embed_dim]
         graph_emb = node_emb.mean(dim=0)           # [embed_dim]
         return node_emb, graph_emb
+
+    def reconstruct_node_features(self, node_emb):
+        """Decode node embeddings back to normalized Digital Twin node features."""
+        return self.reconstruction_head(node_emb)
 
     def encode(self, graph_data):
         """

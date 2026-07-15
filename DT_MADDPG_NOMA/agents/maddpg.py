@@ -20,6 +20,7 @@ import torch.nn.functional as F
 from agents.actor        import Actor
 from agents.critic       import Critic
 from agents.replay_buffer import ReplayBuffer
+from utils.training_diagnostics import grad_norm
 from configs.config import (
     GAMMA, TAU, LR_ACTOR, LR_CRITIC, HIDDEN_DIM,
     BUFFER_SIZE, BATCH_SIZE, UPDATE_EVERY, NOISE_SIGMA, NOISE_DECAY,
@@ -190,6 +191,7 @@ class MADDPGController:
             agent.critic_opt.zero_grad()
             critic_loss.backward()
             nn.utils.clip_grad_norm_(agent.critic.parameters(), 1.0)
+            critic_grad_norm = grad_norm(agent.critic.parameters())
             agent.critic_opt.step()
 
             # ── Actor update ───────────────────────────────────────────────
@@ -207,6 +209,7 @@ class MADDPGController:
             agent.actor_opt.zero_grad()
             actor_loss.backward()
             nn.utils.clip_grad_norm_(agent.actor.parameters(), 0.5)
+            actor_grad_norm = grad_norm(agent.actor.parameters())
             agent.actor_opt.step()
 
             # ── Soft update target networks ────────────────────────────────
@@ -214,6 +217,8 @@ class MADDPGController:
 
             losses[f"agent_{i}/critic"] = float(critic_loss)
             losses[f"agent_{i}/actor"]  = float(actor_loss)
+            losses[f"agent_{i}/critic_grad_norm"] = float(critic_grad_norm)
+            losses[f"agent_{i}/actor_grad_norm"] = float(actor_grad_norm)
 
         return losses
 

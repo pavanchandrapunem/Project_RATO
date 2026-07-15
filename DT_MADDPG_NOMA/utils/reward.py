@@ -19,7 +19,7 @@ from configs.config import (
     UE_TX_POWER_W, ES_ENERGY_EFF, CS_ENERGY_EFF, BACKHAUL_BW,
     UE_CPU_FREQ_MIN_HZ, UE_CPU_FREQ_MAX_HZ,
     EDGE_CPU_FREQ_MIN_HZ, EDGE_CPU_FREQ_MAX_HZ, CLOUD_CPU_FREQ_HZ,
-    UE_SWITCHED_CAPACITANCE
+    UE_SWITCHED_CAPACITANCE, TOTAL_TRANSMISSION_POWER_W, REWARD_SCALE
 )
 from env.edge_server import load_variance, count_overloaded
 from env.user_equipment import get_task, get_latency_budget, get_sensitivity_weights
@@ -84,15 +84,27 @@ def compute_reward(
     Returns:
       float : reward value (higher = better)
     """
+    return compute_reward_detail(agent_id, action, digital_twin, es_idx)["reward"]
+
+
+def compute_reward_detail(
+    agent_id:       int,
+    action:         "np.ndarray",
+    digital_twin,
+    es_idx:         int,
+) -> dict:
+    """Return reward plus task-execution diagnostics for one UE."""
     dt = digital_twin
 
     # ── Parse action ──────────────────────────────────────────────────────────
     gamma  = float(np.clip(action[0], 0.0, 1.0))
+    noma_lambda = float(np.clip(action[1], 0.0, 1.0)) if len(action) > 1 else 0.0
     destination = _remote_destination(action)
 
     # ── Task parameters ───────────────────────────────────────────────────────
     task = get_task(agent_id)
     D_m, C_m = task["data_bits"], task["cpu_cycles"]
+    task_size_bytes = D_m / 8.0
 
     # Split into local vs offloaded portions
     D_off   = gamma * D_m
@@ -102,7 +114,7 @@ def compute_reward(
 
     # Latency deadline from EdgeSimPy User SLA
     user = dt.get_user(agent_id)
-    T_max = get_latency_budget(user) if user is not None else 0.5
+    T_max = get_latency_budget(user, agent_id) if user is not None else 0.5
     w_time, w_energy = get_sensitivity_weights(agent_id)
 
     # DT bias (Δf) for this edge server
@@ -129,8 +141,10 @@ def compute_reward(
         T_bh    = _backhaul_lat(D_off)
         T_exec_c = _exec_lat(C_off, CLOUD_CPU_FREQ_HZ)
         T_cloud = T_up + T_bh + T_exec_c
+        T_remote_exec = T_bh + T_exec_c
     else:
         T_cloud = 0.0
+        T_remote_exec = T_exec_e
 
     # Total latency = bottleneck across parallel paths (Eq. 29)
     T_m = max(T_local, T_edge, T_cloud)
@@ -165,7 +179,34 @@ def compute_reward(
     eta_bal   = -(ALPHA_BALANCE * var + OVERLOAD_PENALTY * n_over)
 
     # ── Final reward (Eq. 36) ─────────────────────────────────────────────────
-    return float(-(w_time * T_m + w_energy * E_m) + eta_time + eta_bal)
+    raw_physical_cost = float(w_time * T_m + w_energy * E_m)
+    unscaled_reward = float(-raw_physical_cost + eta_time + eta_bal)
+    scaled_reward = unscaled_reward / max(REWARD_SCALE, 1e-12)
+    return {
+        "agent_id": agent_id,
+        "task_size_bytes": float(task_size_bytes),
+        "task_size_MB": float(task["data_MB"]),
+        "cpu_cycles": float(C_m),
+        "gamma": gamma,
+        "local_fraction": float(1.0 - gamma),
+        "offloaded_fraction": gamma,
+        "destination": destination,
+        "noma_lambda": noma_lambda,
+        "allocated_transmission_power": float(noma_lambda * TOTAL_TRANSMISSION_POWER_W),
+        "upload_rate": float(rate_bps),
+        "upload_latency": float(T_up),
+        "local_execution_latency": float(T_local),
+        "remote_execution_latency": float(T_remote_exec),
+        "edge_execution_latency": float(T_exec_e),
+        "cloud_execution_latency": float(T_cloud),
+        "total_latency": float(T_m),
+        "total_energy": float(E_m),
+        "sla_deadline": float(T_max),
+        "sla_success": bool(T_m <= T_max),
+        "raw_physical_cost": raw_physical_cost,
+        "unscaled_reward": unscaled_reward,
+        "reward": float(scaled_reward),
+    }
 
 
 # ── Vectorised helper ─────────────────────────────────────────────────────────
@@ -186,5 +227,17 @@ def compute_all_rewards(
     """
     return [
         compute_reward(i, actions[i], digital_twin, es_assignments[i])
+        for i in range(len(actions))
+    ]
+
+
+def compute_all_reward_details(
+    actions:  list,
+    digital_twin,
+    es_assignments: list,
+) -> list:
+    """Compute detailed reward diagnostics for all agents."""
+    return [
+        compute_reward_detail(i, actions[i], digital_twin, es_assignments[i])
         for i in range(len(actions))
     ]

@@ -1,0 +1,126 @@
+Project Status Report
+EdgeAISIM DT-GNN-MADDPG-NOMA
+Updated: July 15, 2026
+
+Current Project State
+
+This workspace is based on the extended EdgeAISIM project, not plain upstream
+EdgeSimPy. EdgeAISIM extends the EdgeSimPy simulator and still exposes the
+Python package name `edge_sim_py`, so code imports from `edge_sim_py` are
+expected.
+
+The active package is `DT_MADDPG_NOMA/`. It contains two main simulation
+entrypoints:
+
+- `DT_MADDPG_NOMA/run_simulation.py`
+  Runs the extended DT-GNN-MADDPG-NOMA simulation.
+  Output folder: `results/`
+
+- `DT_MADDPG_NOMA/run_simulation_paper.py`
+  Runs the paper-style DT-MADDPG-NOMA baseline without GNN.
+  Output folder: `results_paper/`
+
+Both runners now create timestamped run folders using 12-hour time with am/pm:
+
+`YYYYMMDD_hh-mm-ss_am_ffffff`
+`YYYYMMDD_hh-mm-ss_pm_ffffff`
+
+Example:
+
+`results/20260715_02-27-53_pm_715975/`
+`results_paper/20260715_10-14-41_pm_834644/`
+
+Status Maintenance Rule
+
+Update this `PROJECT_STATUS.txt` file after meaningful project changes so the
+status, folder conventions, verification state, and known limitations remain
+synchronized with the codebase.
+
+Important Notes
+
+- Active dataset: `paper_dataset.json`.
+- Paper-scale topology: 20 UEs, 5 edge servers, and 1 logical cloud server.
+- The cloud tier is represented logically in config/reward/helper code because
+  the EdgeAISIM dataset format used here does not contain a native cloud-server
+  entity.
+- The GNN runner is an extension beyond the journal paper.
+- The paper runner is the closer implementation of the journal paper baseline.
+- Task sizes follow the paper: 30 MB, 40 MB, 50 MB, and 60 MB.
+- Some values not numerically specified by the paper are implementation
+  assumptions in `DT_MADDPG_NOMA/configs/config.py`, including task CPU cycles
+  per bit, SLA deadlines, and selected energy constants.
+- Existing generated run folders have been reorganized:
+  - GNN/extended run outputs are under `results/`.
+  - Paper-baseline run outputs are under `results_paper/`.
+- Generated `results/`, `results_paper/`, and `logs/` folders are ignored by
+  git.
+
+Main Files
+
+- `DT_MADDPG_NOMA/run_simulation.py`
+  Main DT-GNN-MADDPG-NOMA simulation entrypoint.
+
+- `DT_MADDPG_NOMA/run_simulation_paper.py`
+  Paper-style DT-MADDPG-NOMA baseline without GNN.
+
+- `DT_MADDPG_NOMA/configs/config.py`
+  Paper-reported parameters, implementation assumptions, and GNN extension
+  parameters.
+
+- `DT_MADDPG_NOMA/env/digital_twin.py`
+  Digital Twin topology, NOMA clusters, channel gains, graph construction, and
+  per-agent state helpers.
+
+- `DT_MADDPG_NOMA/utils/reward.py`
+  Reward model for latency, energy, SLA penalty, and edge-server load-balance
+  penalty.
+
+- `DT_MADDPG_NOMA/utils/metrics_collector.py`
+  Disk-backed CSV metrics and paper-style Fig. 7-10 plotting.
+
+- `DT_MADDPG_NOMA/utils/training_diagnostics.py`
+  Training diagnostics for losses, gradients, parameter changes, migration
+  counts, NOMA checks, and task traces.
+
+- `DT_MADDPG_NOMA/utils/unit_audit.py`
+  Startup unit audit for task, latency, energy, and power assumptions.
+
+Current Checkpoints
+
+- `maddpg_paper_50ep_fresh.pt`
+- `maddpg_paper_300ep_fresh.pt`
+- `maddpg_gnn_50ep_fresh.pt`
+- Older checkpoints are archived in `old_checkpoints_20260715/`.
+
+Current Output Convention
+
+- Run the GNN/extended version:
+  `python DT_MADDPG_NOMA/run_simulation.py`
+
+  Outputs go to:
+  `results/<12-hour timestamp>/`
+
+- Run the paper baseline:
+  `python DT_MADDPG_NOMA/run_simulation_paper.py`
+
+  Outputs go to:
+  `results_paper/<12-hour timestamp>/`
+
+Similarity to Journal Paper
+
+- `run_simulation_paper.py` is the closest implementation of the paper's
+  DT-MADDPG-NOMA method.
+- `run_simulation.py` is an extended version that adds GNN-based Digital Twin
+  graph encoding and should be presented as an extension, not as the exact
+  journal-paper reproduction.
+
+Known Limitations
+
+- Authentication delay and authentication energy from the paper are not fully
+  modeled because exact numeric values are not provided.
+- Inter-edge and edge-cloud transfer behavior is approximated through configured
+  rates and EdgeAISIM simulation mechanics.
+- The reward model supports task splitting through `gamma`, while the simulator
+  execution path still performs discrete service migration.
+- Some baseline curves in the metrics plotter are taken or approximated from
+  the paper figures rather than rerun from independent baseline implementations.

@@ -106,9 +106,23 @@ ALPHA_BALANCE = 0.1
 OVERLOAD_PENALTY = 2.0
 LATENCY_PENALTY = 1.0
 
-# ── Task CPU cycles; not numerically reported by the paper ───────────────────
-TASK_CPU_CYCLES_PER_BIT = 330.0
-DEFAULT_LATENCY_BUDGET_S = 0.5
+# ── Task CPU cycles and SLA deadlines; not numerically reported by the paper ─
+# The paper reports 30/40/50/60 MB task sizes but does not report CPU cycles per
+# bit or exact SLA deadlines. A moderate edge-AI workload of 20 cycles/bit keeps
+# CPU demand physically meaningful without making every task infeasible under
+# the reported 20 MHz NOMA and 100 Mbps edge-cloud links.
+TASK_CPU_CYCLES_PER_BIT = 20.0
+ASSUMED_SLA_DEADLINES_S = {
+    30: 12.0,
+    40: 20.0,
+    50: 30.0,
+    60: 45.0,
+}
+DEFAULT_LATENCY_BUDGET_S = 20.0
+
+# Reward scaling preserves the objective ordering while keeping critic targets
+# numerically stable. Physical unscaled costs are still reported by diagnostics.
+REWARD_SCALE = 1000.0
 
 # ── Energy model assumptions not fully specified numerically in the paper ────
 UE_TX_POWER_W = TOTAL_TRANSMISSION_POWER_W
@@ -166,6 +180,8 @@ def implementation_assumption_summary() -> dict:
         "DT_BIAS_STD": DT_BIAS_STD,
         "REWARD_WEIGHTS": (W_TIME, W_ENERGY),
         "TASK_CPU_CYCLES_PER_BIT": TASK_CPU_CYCLES_PER_BIT,
+        "ASSUMED_SLA_DEADLINES_S": ASSUMED_SLA_DEADLINES_S,
         "DEFAULT_LATENCY_BUDGET_S": DEFAULT_LATENCY_BUDGET_S,
+        "REWARD_SCALE": REWARD_SCALE,
         "RANDOM_SEED": RANDOM_SEED,
     }

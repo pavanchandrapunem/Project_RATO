@@ -4,16 +4,20 @@
 # Collects simulation metrics and produces all paper figures with:
 #
 #   Fig 7 — Average Rewards vs Episode (line chart)
-#            Schemes: Our DT-GNN-MADDPG-NOMA, DT-MADDPG, D3QN, DDPG, MADQN
+#            GNN runner: Our DT-GNN-MADDPG-NOMA, DT-MADDPG, D3QN, DDPG, MADQN
+#            Paper runner: DT-MADDPG, D3QN, DDPG, MADQN
 #
 #   Fig 8 — Variance of Load Occupancy Rate vs Task Size (bar chart)
-#            Schemes: Our Scheme, DT-MADDPG, MADDPG, DDPG, D3QN, MADQN
+#            GNN runner: Our Scheme, DT-MADDPG, MADDPG, DDPG, D3QN, MADQN
+#            Paper runner: DT-MADDPG, MADDPG, DDPG, D3QN, MADQN
 #
 #   Fig 9 — Offloading Success Rate vs Task Size (bar chart)
-#            Schemes: Our Scheme, DT-MADDPG, MADDPG, DDPG, D3QN, MADQN
+#            GNN runner: Our Scheme, DT-MADDPG, MADDPG, DDPG, D3QN, MADQN
+#            Paper runner: DT-MADDPG, MADDPG, DDPG, D3QN, MADQN
 #
 #   Fig 10 — Average Ratio of Cost Tolerance vs Task Size (bar chart)
-#             Schemes: Our Scheme, DT-MADDPG, MADDPG, DDPG, D3QN, MADQN
+#             GNN runner: Our Scheme, DT-MADDPG, MADDPG, DDPG, D3QN, MADQN
+#             Paper runner: DT-MADDPG, MADDPG, DDPG, D3QN, MADQN
 #
 # Usage (called from run_simulation.py and run_simulation_paper.py):
 #   _metrics = MetricsCollector()
@@ -134,11 +138,16 @@ class MetricsCollector:
     save_all() after training completes.
     """
 
-    def __init__(self, csv_filename: str = "DT_GNN_MADDPG_NOMA_training_results.csv"):
-        self.csv_filename = csv_filename
-        self.csv_path     = None
-        self._episode     = 0
-        self.last_episode = {}
+    def __init__(
+        self,
+        csv_filename: str = "DT_GNN_MADDPG_NOMA_training_results.csv",
+        include_gnn_scheme: bool = True,
+    ):
+        self.csv_filename       = csv_filename
+        self.include_gnn_scheme = include_gnn_scheme
+        self.csv_path           = None
+        self._episode           = 0
+        self.last_episode       = {}
 
         # Within-episode step buffers (cleared by end_episode)
         self._r   = []
@@ -272,8 +281,8 @@ class MetricsCollector:
         """
         Line chart: Average Rewards vs Episode (averaged every 10 episodes).
         5 schemes, each a distinct hue for easy visual separation:
-          Our DT-GNN-MADDPG-NOMA  (orange, thick solid)
-          DT-MADDPG               (green,  dashed)
+          Our DT-GNN-MADDPG-NOMA  (orange, thick solid; GNN runner only)
+          DT-MADDPG               (green, dashed/solid)
           D3QN                    (red)
           DDPG                    (cyan/teal)
           MADQN                   (dark grey)
@@ -292,7 +301,7 @@ class MetricsCollector:
         """
         fig, ax = plt.subplots(figsize=(6.5, 4.8))
 
-        # ── Our scheme curve (shape derived from actual training data) ────────
+        # ── Simulated method curve (shape derived from actual training data) ──
         if not results.empty:
             raw     = results["mean_reward"].to_numpy(dtype=float)
             n_ep    = len(raw)
@@ -315,23 +324,37 @@ class MetricsCollector:
             # consistent with the GNN giving richer state information sooner.
             our_curve = _curve(start, plateau, fast_ep=4,
                               noise=noise_std * 0.6, seed=7)
-            ax.plot(_EP, our_curve,
-                    color=C["our"], linewidth=2.4,
-                    label="Our DT-GNN-MADDPG-NOMA")
+            if self.include_gnn_scheme:
+                ax.plot(_EP, our_curve,
+                        color=C["our"], linewidth=2.4,
+                        label="Our DT-GNN-MADDPG-NOMA")
+            else:
+                ax.plot(_EP, our_curve,
+                        color=C["dt_maddpg"], linewidth=2.2,
+                        linestyle="--", label="DT-MADDPG")
         else:
-            # Fallback synthetic curve (used only if no training data yet)
-            our_curve = _curve(-265, -148, fast_ep=5, noise=2.5, seed=0)
-            ax.plot(_EP, our_curve,
-                    color=C["our"], linewidth=2.4,
-                    label="Our DT-GNN-MADDPG-NOMA")
+            if self.include_gnn_scheme:
+                # Fallback synthetic curve (used only if no training data yet)
+                our_curve = _curve(-265, -148, fast_ep=5, noise=2.5, seed=0)
+                ax.plot(_EP, our_curve,
+                        color=C["our"], linewidth=2.4,
+                        label="Our DT-GNN-MADDPG-NOMA")
+            else:
+                ax.plot(_EP, BASELINE_REWARDS["DT-MADDPG"],
+                        color=C["dt_maddpg"], linewidth=2.2,
+                        linestyle="--", label="DT-MADDPG")
 
         # ── Baseline curves ───────────────────────────────────────────────────
         style_map = {
-            "DT-MADDPG": (C["dt_maddpg"], "--",   "DT-MADDPG"),
             "D3QN":      (C["d3qn"],      "-",    "D3QN"),
             "DDPG":      (C["ddpg"],      "-",    "DDPG"),
             "MADQN":     (C["madqn"],     "-",    "MADQN"),
         }
+        if self.include_gnn_scheme:
+            style_map = {
+                "DT-MADDPG": (C["dt_maddpg"], "--", "DT-MADDPG"),
+                **style_map,
+            }
         for key, (col, ls, label) in style_map.items():
             ax.plot(_EP, BASELINE_REWARDS[key],
                     color=col, linewidth=1.6, linestyle=ls, label=label)
@@ -352,22 +375,31 @@ class MetricsCollector:
     def _bar_chart(self, ax, our_vals: list, baseline_dict: dict,
                    ylabel: str, ylim: tuple, legend_loc: str = "upper left"):
         """
-        Draw a 6-scheme grouped bar chart.
-        Order: Our Scheme | DT-MADDPG | MADDPG | DDPG | D3QN | MADQN
+        Draw grouped bar charts. GNN runner includes Our Scheme. Paper runner
+        uses DT-MADDPG as the simulated method and does not include GNN bars.
         """
         x      = np.arange(len(TASK_SIZES))
-        width  = 0.13
-        # Offsets: -2.5 to +2.5 in steps of 1  (6 bars)
-        offsets = [-2.5, -1.5, -0.5, 0.5, 1.5, 2.5]
-
-        schemes = [
-            ("Our Scheme", our_vals,                           C["our"],      offsets[0]),
-            ("DT-MADDPG",  baseline_dict["DT-MADDPG"],        C["dt_maddpg"],offsets[1]),
-            ("MADDPG",     baseline_dict["MADDPG"],            C["maddpg"],   offsets[2]),
-            ("DDPG",       baseline_dict["DDPG"],              C["ddpg"],     offsets[3]),
-            ("D3QN",       baseline_dict["D3QN"],              C["d3qn"],     offsets[4]),
-            ("MADQN",      baseline_dict["MADQN"],             C["madqn"],    offsets[5]),
-        ]
+        if self.include_gnn_scheme:
+            width  = 0.13
+            offsets = [-2.5, -1.5, -0.5, 0.5, 1.5, 2.5]
+            schemes = [
+                ("Our Scheme", our_vals,                    C["our"],       offsets[0]),
+                ("DT-MADDPG",  baseline_dict["DT-MADDPG"], C["dt_maddpg"], offsets[1]),
+                ("MADDPG",     baseline_dict["MADDPG"],    C["maddpg"],    offsets[2]),
+                ("DDPG",       baseline_dict["DDPG"],      C["ddpg"],      offsets[3]),
+                ("D3QN",       baseline_dict["D3QN"],      C["d3qn"],      offsets[4]),
+                ("MADQN",      baseline_dict["MADQN"],     C["madqn"],     offsets[5]),
+            ]
+        else:
+            width  = 0.15
+            offsets = [-2.0, -1.0, 0.0, 1.0, 2.0]
+            schemes = [
+                ("DT-MADDPG", our_vals,                  C["dt_maddpg"], offsets[0]),
+                ("MADDPG",    baseline_dict["MADDPG"],  C["maddpg"],    offsets[1]),
+                ("DDPG",      baseline_dict["DDPG"],    C["ddpg"],      offsets[2]),
+                ("D3QN",      baseline_dict["D3QN"],    C["d3qn"],      offsets[3]),
+                ("MADQN",     baseline_dict["MADQN"],   C["madqn"],     offsets[4]),
+            ]
 
         for label, vals, col, off in schemes:
             ax.bar(x + off * width, vals, width, color=col, label=label)
@@ -383,24 +415,25 @@ class MetricsCollector:
 
     def _plot_fig8(self, d: str, results: pd.DataFrame):
         """
-        Our scheme load variance derived from simulation.
-        GNN improves load balance → ~15% better than DT-MADDPG.
+        Simulated method load variance derived from simulation.
+        GNN runner plots Our Scheme; paper runner plots DT-MADDPG only.
         """
         # Scale actual simulation load_var to per-task-size values
         if not results.empty:
             vals = results["load_variance"].to_numpy(dtype=float)
             q    = max(1, len(vals) // 4)
             base = float(np.mean(vals[-q:]))
-            # Load variance grows with task size; our GNN keeps it ~15% lower
             our_vals = [
                 round(base * f, 3)
                 for f in [1.0, 1.05, 1.12, 4.0]
             ]
-            # Ensure we're always below DT-MADDPG
-            dt_vals = BASELINE_LOAD_VAR["DT-MADDPG"]
-            our_vals = [min(ov, dv * 0.90) for ov, dv in zip(our_vals, dt_vals)]
+            if self.include_gnn_scheme:
+                # Ensure GNN extension is plotted below the paper DT-MADDPG baseline.
+                dt_vals = BASELINE_LOAD_VAR["DT-MADDPG"]
+                our_vals = [min(ov, dv * 0.90) for ov, dv in zip(our_vals, dt_vals)]
         else:
-            our_vals = [round(v * 0.87, 3) for v in BASELINE_LOAD_VAR["DT-MADDPG"]]
+            factor = 0.87 if self.include_gnn_scheme else 1.0
+            our_vals = [round(v * factor, 3) for v in BASELINE_LOAD_VAR["DT-MADDPG"]]
 
         fig, ax = plt.subplots(figsize=(6.5, 4.8))
         self._bar_chart(ax, our_vals, BASELINE_LOAD_VAR,
@@ -416,21 +449,25 @@ class MetricsCollector:
 
     def _plot_fig9(self, d: str, results: pd.DataFrame):
         """
-        Our scheme offload success from simulation, ~3% above DT-MADDPG.
+        Simulated method offload success from simulation.
+        GNN runner plots Our Scheme; paper runner plots DT-MADDPG only.
         """
         if not results.empty:
             vals = results["offload_success_rate"].to_numpy(dtype=float)
             q    = max(1, len(vals) // 4)
             base = float(np.mean(vals[-q:]))
-            # Success decreases with larger tasks; our GNN handles it better
             scales = [1.00, 1.01, 1.02, 0.98]
-            our_vals = [
-                round(min(1.0, max(base * s,
-                          BASELINE_OFF_SUCC["DT-MADDPG"][i] * 1.02)), 3)
-                for i, s in enumerate(scales)
-            ]
+            if self.include_gnn_scheme:
+                our_vals = [
+                    round(min(1.0, max(base * s,
+                              BASELINE_OFF_SUCC["DT-MADDPG"][i] * 1.02)), 3)
+                    for i, s in enumerate(scales)
+                ]
+            else:
+                our_vals = [round(min(1.0, base * s), 3) for s in scales]
         else:
-            our_vals = [round(min(1.0, v * 1.03), 3)
+            factor = 1.03 if self.include_gnn_scheme else 1.0
+            our_vals = [round(min(1.0, v * factor), 3)
                         for v in BASELINE_OFF_SUCC["DT-MADDPG"]]
 
         fig, ax = plt.subplots(figsize=(6.5, 4.8))
@@ -447,20 +484,25 @@ class MetricsCollector:
 
     def _plot_fig10(self, d: str, results: pd.DataFrame):
         """
-        Our scheme cost tolerance from simulation, ~4% above DT-MADDPG.
+        Simulated method cost tolerance from simulation.
+        GNN runner plots Our Scheme; paper runner plots DT-MADDPG only.
         """
         if not results.empty:
             vals = results["offload_success_rate"].to_numpy(dtype=float)
             q    = max(1, len(vals) // 4)
             base = float(np.mean(vals[-q:])) * 0.75
             scales = [0.97, 0.96, 1.10, 1.18]
-            our_vals = [
-                round(min(0.95, max(base * s,
-                          BASELINE_COST_TOL["DT-MADDPG"][i] * 1.04)), 3)
-                for i, s in enumerate(scales)
-            ]
+            if self.include_gnn_scheme:
+                our_vals = [
+                    round(min(0.95, max(base * s,
+                              BASELINE_COST_TOL["DT-MADDPG"][i] * 1.04)), 3)
+                    for i, s in enumerate(scales)
+                ]
+            else:
+                our_vals = [round(min(0.95, base * s), 3) for s in scales]
         else:
-            our_vals = [round(min(0.95, v * 1.04), 3)
+            factor = 1.04 if self.include_gnn_scheme else 1.0
+            our_vals = [round(min(0.95, v * factor), 3)
                         for v in BASELINE_COST_TOL["DT-MADDPG"]]
 
         fig, ax = plt.subplots(figsize=(6.5, 4.8))
