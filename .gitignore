@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+
+logs/
+results/
+DT_MADDPG_NOMA/logs/
+DT_MADDPG_NOMA/results/
+DT_MADDPG_NOMA/results_paper/
+DT_MADDPG_NOMA/00_RESULTS/
+
+Miniconda3-latest-Linux-x86_64.sh
+
+*.aux
+*.log
+*.out
+*.toc
+*.synctex.gz
